@@ -58,6 +58,7 @@ type NodeInventory interface {
 
 type RegionStore interface {
 	PickNode(regionID int64) (int64, string, error)
+	PickNodeAmong(regionID int64, allowed func(credentialID int64, nodeName string) bool) (int64, string, error)
 	NetworkAllowed(regionID int64, networkProfileID int64) (bool, error)
 }
 
@@ -677,11 +678,36 @@ func (s *Service) Create(req CreateRequest) (CreateResponse, error) {
 		return CreateResponse{}, err
 	}
 
+	// Resolve the image before choosing a node: a local fallback image can only
+	// boot on the nodes that hold it.
+	image, err := s.resolveImage(req.CloudInitImageID, req.CloudInitImagePath)
+	if err != nil {
+		return CreateResponse{}, err
+	}
+	req.CloudInitImageID = image.ID
+	req.CloudInitImagePath = image.ImagePath
+	imageLocations, localImage, err := s.localImageLocations(image)
+	if err != nil {
+		return CreateResponse{}, err
+	}
+	if localImage && len(imageLocations) == 0 {
+		return CreateResponse{}, fmt.Errorf("local cloud image %s is not available on any node; run image discovery again", image.ImagePath)
+	}
+
 	if req.RegionID > 0 {
 		if s.regions == nil {
 			return CreateResponse{}, errors.New("regions are not configured")
 		}
-		credentialID, nodeName, err := s.regions.PickNode(req.RegionID)
+		var credentialID int64
+		var nodeName string
+		if localImage {
+			credentialID, nodeName, err = s.regions.PickNodeAmong(req.RegionID, func(credentialID int64, nodeName string) bool {
+				_, ok := imageLocations[imageNodeKey(credentialID, nodeName)]
+				return ok
+			})
+		} else {
+			credentialID, nodeName, err = s.regions.PickNode(req.RegionID)
+		}
 		if err != nil {
 			return CreateResponse{}, err
 		}
@@ -704,13 +730,15 @@ func (s *Service) Create(req CreateRequest) (CreateResponse, error) {
 	if err := s.validateNode(req.ProxmoxCredentialID, req.ProxmoxNodeName); err != nil {
 		return CreateResponse{}, err
 	}
-
-	image, err := s.resolveImage(req.CloudInitImageID, req.CloudInitImagePath)
-	if err != nil {
-		return CreateResponse{}, err
+	if localImage {
+		location, ok := imageLocations[imageNodeKey(req.ProxmoxCredentialID, req.ProxmoxNodeName)]
+		if !ok {
+			return CreateResponse{}, fmt.Errorf("local cloud image %s is not on node %s; select a node that holds it or use a shared image", image.ImagePath, req.ProxmoxNodeName)
+		}
+		if err := s.verifyLocalImageOnNode(image.ImagePath, location); err != nil {
+			return CreateResponse{}, err
+		}
 	}
-	req.CloudInitImageID = image.ID
-	req.CloudInitImagePath = image.ImagePath
 
 	sshUser := "root"
 	automationKey, err := s.sshKeys.GetAutomationKey()
@@ -1214,47 +1242,6 @@ func (s *Service) DiscoverImages(credentialID int64, nodeName string, storageID 
 		return strings.ToLower(discovered[i].Name) < strings.ToLower(discovered[j].Name)
 	})
 	return discovered, nil
-}
-
-func (s *Service) DiscoverImagesAutomatically(storageID ...string) ([]CloudInitImage, error) {
-	selectedStorageID := defaultCloudImageStorageID
-	if len(storageID) > 0 && strings.TrimSpace(storageID[0]) != "" {
-		selectedStorageID = strings.TrimSpace(storageID[0])
-	}
-	nodes, err := s.nodes.ListEnabledNodes()
-	if err != nil {
-		return nil, fmt.Errorf("list enabled Proxmox nodes: %w", err)
-	}
-	storage, err := s.proxmoxCredentials.ListStorageInventory()
-	if err != nil {
-		return nil, fmt.Errorf("list Proxmox storage inventory: %w", err)
-	}
-	sharedNodes := make(map[string]bool)
-	for _, item := range storage.Items {
-		if strings.EqualFold(strings.TrimSpace(item.StorageID), selectedStorageID) && item.Enabled && item.Active && item.Shared {
-			sharedNodes[strings.ToLower(strings.TrimSpace(item.NodeName))] = true
-		}
-	}
-	sort.Slice(nodes, func(i, j int) bool {
-		left := nodes[i].MemoryTotalBytes - nodes[i].MemoryUsedBytes
-		right := nodes[j].MemoryTotalBytes - nodes[j].MemoryUsedBytes
-		return left > right
-	})
-	var lastErr error
-	for _, node := range nodes {
-		if node.CredentialID <= 0 || !sharedNodes[strings.ToLower(strings.TrimSpace(node.NodeName))] || (strings.TrimSpace(node.Status) != "" && !strings.EqualFold(node.Status, "online")) {
-			continue
-		}
-		images, discoverErr := s.DiscoverImages(node.CredentialID, node.NodeName, selectedStorageID)
-		if discoverErr == nil {
-			return images, nil
-		}
-		lastErr = discoverErr
-	}
-	if lastErr != nil {
-		return nil, fmt.Errorf("discover shared cloud images from eligible Proxmox nodes: %w", lastErr)
-	}
-	return nil, errors.New("no eligible online Proxmox node can access shared cloud-images storage")
 }
 
 func (s *Service) reconcileDiscoveredImages(storageID string, seen []string) error {

@@ -11,12 +11,15 @@ import (
 )
 
 var (
-	ErrRegionNotFound  = errors.New("region not found")
-	ErrRegionInUse     = errors.New("region is in use")
-	ErrRegionNoNode    = errors.New("region has no enabled Proxmox node")
-	ErrNodeAssigned    = errors.New("Proxmox node is already assigned to another region")
-	ErrNodeNotFound    = errors.New("Proxmox node not found")
-	ErrNodeNotAssigned = errors.New("Proxmox node is not assigned to this region")
+	ErrRegionNotFound = errors.New("region not found")
+	ErrRegionInUse    = errors.New("region is in use")
+	ErrRegionNoNode   = errors.New("region has no enabled Proxmox node")
+	// ErrRegionNoImageNode means the region has nodes, but none holds the
+	// selected local cloud image.
+	ErrRegionNoImageNode = errors.New("no enabled Proxmox node in this location holds the selected local cloud image; choose a shared image or another location")
+	ErrNodeAssigned      = errors.New("Proxmox node is already assigned to another region")
+	ErrNodeNotFound      = errors.New("Proxmox node not found")
+	ErrNodeNotAssigned   = errors.New("Proxmox node is not assigned to this region")
 )
 
 type Region struct {
@@ -312,6 +315,48 @@ func (s *Service) PickNode(regionID int64) (int64, string, error) {
 		return 0, "", fmt.Errorf("pick region node: %w", err)
 	}
 	return credentialID, nodeName, nil
+}
+
+// PickNodeAmong is PickNode limited to nodes accepted by allowed, for example
+// the nodes that hold a local cloud image.
+func (s *Service) PickNodeAmong(regionID int64, allowed func(credentialID int64, nodeName string) bool) (int64, string, error) {
+	if regionID <= 0 {
+		return 0, "", ErrRegionNotFound
+	}
+	rows, err := s.db.Query(
+		`SELECT n.credential_id, n.node_name
+		   FROM region_nodes rn
+		   JOIN proxmox_nodes n ON n.id = rn.proxmox_node_id
+		   JOIN regions r ON r.id = rn.region_id
+		  WHERE rn.region_id = $1
+		    AND r.enabled = TRUE
+		    AND n.enabled = TRUE
+		  ORDER BY n.id ASC`,
+		regionID,
+	)
+	if err != nil {
+		return 0, "", fmt.Errorf("pick region node: %w", err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var credentialID int64
+		var nodeName string
+		if err := rows.Scan(&credentialID, &nodeName); err != nil {
+			return 0, "", fmt.Errorf("pick region node: %w", err)
+		}
+		found = true
+		if allowed == nil || allowed(credentialID, nodeName) {
+			return credentialID, nodeName, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, "", fmt.Errorf("pick region node: %w", err)
+	}
+	if !found {
+		return 0, "", ErrRegionNoNode
+	}
+	return 0, "", ErrRegionNoImageNode
 }
 
 func (s *Service) NetworkAllowed(regionID int64, networkProfileID int64) (bool, error) {

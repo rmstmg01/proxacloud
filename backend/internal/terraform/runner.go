@@ -496,11 +496,93 @@ func prepareCloudInitSnippetStorage(workDir string, auth ProxmoxAuth) (string, e
 	return "Prepared Proxmox local snippet storage for cloud-init", nil
 }
 
+// cloudImageAliasScript runs on the Proxmox node that holds the image file
+// ($1). It creates a link whose extension matches the real disk format and
+// prints that format.
+const cloudImageAliasScript = `set -eu
+source="$1"
+test -r "$source"
+format=$(qemu-img info "$source" | sed -n 's/^file format: //p' | head -n 1)
+case "$format" in qcow2|raw|vmdk) ;; *) echo "unsupported image format: $format" >&2; exit 1 ;; esac
+target="${source%.img}.$format"
+if [ ! -e "$target" ]; then ln "$source" "$target" 2>/dev/null || ln -s "$source" "$target"; fi
+test -r "$target"
+printf '%s' "$format"`
+
+// cloudImageAliasCommand finds the storage's directory with pvesh rather than
+// assuming /mnt/pve/<storage>, so it works for both the shared cloud-images NFS
+// storage and node-local fallback storage such as "local" (/var/lib/vz). Shared
+// storage is prepared on whichever host we reached. Local storage must be
+// prepared on the node that holds the file: when the SSH host is another node of
+// the same Proxmox cluster, the script hops there over the cluster's own SSH.
+func cloudImageAliasCommand(storageID, filename, nodeName string) string {
+	return fmt.Sprintf(`set -eu
+storage=%s
+file=%s
+node=%s
+script=%s
+storage_json=$(pvesh get "/storage/$storage" --output-format json)
+base=$(printf '%%s' "$storage_json" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+type=$(printf '%%s' "$storage_json" | sed -n 's/.*"type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+shared=$(printf '%%s' "$storage_json" | sed -n 's/.*"shared"[[:space:]]*:[[:space:]]*\([0-9]\).*/\1/p')
+if [ -z "$base" ]; then base="/mnt/pve/$storage"; fi
+case "$base" in *[!A-Za-z0-9/._-]*) echo "unsupported storage path: $base" >&2; exit 1 ;; esac
+source="$base/import/$file"
+if [ "$type" = nfs ] || [ "$shared" = 1 ] || [ -z "$node" ] || [ "$node" = "$(hostname -s 2>/dev/null)" ] || [ "$node" = "$(hostname)" ]; then
+  sh -c "$script" sh "$source"
+else
+  printf '%%s\n' "$script" | ssh -o BatchMode=yes -o ConnectTimeout=10 "$node" sh -s -- "$source"
+fi`,
+		shellQuote(storageID), shellQuote(filename), shellQuote(nodeName), shellQuote(cloudImageAliasScript))
+}
+
+type cloudImageAliasTarget struct {
+	Host     string
+	NodeName string
+}
+
+// cloudImageAliasTargets lists each distinct Proxmox node that will boot the
+// image, with the SSH host used to reach it.
+func cloudImageAliasTargets(values map[string]any, defaultHost string) []cloudImageAliasTarget {
+	targets := make([]cloudImageAliasTarget, 0, 1)
+	seen := map[string]bool{}
+	add := func(host, nodeName string) {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			host = defaultHost
+		}
+		nodeName = strings.TrimSpace(nodeName)
+		key := strings.ToLower(nodeName) + "@" + host
+		if host == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		targets = append(targets, cloudImageAliasTarget{Host: host, NodeName: nodeName})
+	}
+	if nodes, ok := values["nodes"].([]any); ok {
+		for _, rawNode := range nodes {
+			node, ok := rawNode.(map[string]any)
+			if !ok {
+				continue
+			}
+			address, _ := node["proxmox_node_address"].(string)
+			nodeName, _ := node["proxmox_node_name"].(string)
+			add(address, nodeName)
+		}
+	}
+	if len(targets) == 0 {
+		nodeName, _ := values["proxmox_node_name"].(string)
+		add("", nodeName)
+	}
+	return targets
+}
+
 // prepareCloudImageImportAlias handles Ubuntu-style cloud images whose file
 // name ends in .img. Proxmox can list those files as import content, but its
 // directory-storage parser only accepts raw, qcow2 and vmdk extensions when a
-// VM consumes import-from. The alias is a hard link (or symlink fallback) on
-// the shared storage, so the image remains on NFS and is not copied per node.
+// VM consumes import-from. The alias is a hard link (or symlink fallback) next
+// to the image: on shared NFS storage it is created once for every node; on
+// local fallback storage it is created on each node that boots the image.
 func prepareCloudImageImportAlias(workDir string, auth ProxmoxAuth) (string, error) {
 	tfvarsPath := filepath.Join(workDir, "terraform.tfvars.json")
 	raw, err := os.ReadFile(tfvarsPath)
@@ -529,43 +611,29 @@ func prepareCloudImageImportAlias(workDir string, auth ProxmoxAuth) (string, err
 		return "", fmt.Errorf("cloud image import path %q contains unsupported characters", imageID)
 	}
 	if strings.TrimSpace(auth.SSHUsername) == "" || strings.TrimSpace(auth.SSHPassword) == "" {
-		return "", fmt.Errorf("cloud image %q needs a Proxmox-compatible import alias; Proxmox SSH username and password are required to create it on the shared NFS storage", imageID)
+		return "", fmt.Errorf("cloud image %q needs a Proxmox-compatible import alias; Proxmox SSH username and password are required to create it on the image storage", imageID)
 	}
 
-	host := proxmoxSSHAddress(auth.Endpoint)
-	if nodes, ok := values["nodes"].([]any); ok && len(nodes) > 0 {
-		if first, ok := nodes[0].(map[string]any); ok {
-			if address, ok := first["proxmox_node_address"].(string); ok && strings.TrimSpace(address) != "" {
-				host = strings.TrimSpace(address)
-			}
-		}
-	}
-	if host == "" {
+	targets := cloudImageAliasTargets(values, proxmoxSSHAddress(auth.Endpoint))
+	if len(targets) == 0 {
 		return "", errors.New("cannot determine a Proxmox SSH address for cloud image import preparation")
 	}
+	for _, target := range targets {
+		if target.NodeName != "" && !safeProxmoxImportComponent.MatchString(target.NodeName) {
+			return "", fmt.Errorf("proxmox node name %q contains unsupported characters", target.NodeName)
+		}
+	}
 
-	sourcePath := "/mnt/pve/" + storageID + "/import/" + filename
-	command := fmt.Sprintf(
-		"set -eu; source=%s; test -r \"$source\"; format=$(qemu-img info \"$source\" | sed -n 's/^file format: //p' | head -n 1); case \"$format\" in qcow2|raw|vmdk) ;; *) echo \"unsupported image format: $format\" >&2; exit 1 ;; esac; target=\"${source%%.img}.$format\"; if [ ! -e \"$target\" ]; then ln \"$source\" \"$target\" 2>/dev/null || ln -s \"$source\" \"$target\"; fi; test -r \"$target\"; printf '%%s' \"$format\"",
-		shellQuote(sourcePath),
-	)
-	client, err := dialProxmoxSSH(host, auth)
-	if err != nil {
-		return "", fmt.Errorf("connect to Proxmox over SSH to prepare shared cloud image: %w", err)
-	}
-	defer client.Close()
-	session, err := client.NewSession()
-	if err != nil {
-		return "", fmt.Errorf("open Proxmox SSH session to prepare shared cloud image: %w", err)
-	}
-	formatOutput, err := session.CombinedOutput(command)
-	_ = session.Close()
-	if err != nil {
-		return "", fmt.Errorf("prepare shared cloud image %q: %w: %s", imageID, err, strings.TrimSpace(string(formatOutput)))
-	}
-	format := strings.TrimSpace(string(formatOutput))
-	if format != "qcow2" && format != "raw" && format != "vmdk" {
-		return "", fmt.Errorf("prepare shared cloud image %q returned unsupported format %q", imageID, format)
+	format := ""
+	for _, target := range targets {
+		nodeFormat, err := runCloudImageAliasCommand(target, auth, imageID, cloudImageAliasCommand(storageID, filename, target.NodeName))
+		if err != nil {
+			return "", err
+		}
+		if format != "" && nodeFormat != format {
+			return "", fmt.Errorf("cloud image %q has format %s on node %s but %s elsewhere; make the copies identical", imageID, nodeFormat, target.NodeName, format)
+		}
+		format = nodeFormat
 	}
 
 	aliasFilename := strings.TrimSuffix(filename, filepath.Ext(filename)) + "." + format
@@ -579,7 +647,33 @@ func prepareCloudImageImportAlias(workDir string, auth ProxmoxAuth) (string, err
 	if err := os.WriteFile(tfvarsPath, updated, 0o644); err != nil {
 		return "", fmt.Errorf("update terraform workspace image alias: %w", err)
 	}
-	return fmt.Sprintf("Prepared shared NFS cloud image alias %s for Proxmox import", aliasID), nil
+	return fmt.Sprintf("Prepared cloud image alias %s for Proxmox import", aliasID), nil
+}
+
+func runCloudImageAliasCommand(target cloudImageAliasTarget, auth ProxmoxAuth, imageID, command string) (string, error) {
+	where := target.Host
+	if target.NodeName != "" {
+		where = fmt.Sprintf("node %s via %s", target.NodeName, target.Host)
+	}
+	client, err := dialProxmoxSSH(target.Host, auth)
+	if err != nil {
+		return "", fmt.Errorf("connect to Proxmox over SSH (%s) to prepare cloud image: %w", where, err)
+	}
+	defer client.Close()
+	session, err := client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("open Proxmox SSH session (%s) to prepare cloud image: %w", where, err)
+	}
+	output, err := session.CombinedOutput(command)
+	_ = session.Close()
+	if err != nil {
+		return "", fmt.Errorf("prepare cloud image %q on %s: %w: %s", imageID, where, err, strings.TrimSpace(string(output)))
+	}
+	format := strings.TrimSpace(string(output))
+	if format != "qcow2" && format != "raw" && format != "vmdk" {
+		return "", fmt.Errorf("prepare cloud image %q on %s returned unsupported format %q", imageID, where, format)
+	}
+	return format, nil
 }
 
 func dialProxmoxSSH(host string, auth ProxmoxAuth) (*ssh.Client, error) {
