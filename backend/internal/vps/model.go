@@ -131,6 +131,15 @@ type CloudInitImage struct {
 	LastSeenAt       time.Time `json:"last_seen_at"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
+	// Placement and LocalNodes are filled in by image discovery: "shared" images
+	// boot on any node, "local" fallback images only on LocalNodes.
+	Placement  string         `json:"placement,omitempty"`
+	LocalNodes []ImageNodeRef `json:"local_nodes,omitempty"`
+}
+
+type ImageNodeRef struct {
+	CredentialID int64  `json:"credential_id"`
+	NodeName     string `json:"node_name"`
 }
 
 type CreateCloudInitImageRequest struct {

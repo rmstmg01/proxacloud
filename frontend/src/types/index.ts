@@ -391,6 +391,9 @@ export interface VPSCloudInitImage {
   last_seen_at: string;
   created_at: string;
   updated_at: string;
+  // Set by image discovery. "local" fallback images boot only on local_nodes.
+  placement?: 'shared' | 'local';
+  local_nodes?: { credential_id: number; node_name: string }[];
 }
 
 export interface VPSInstance {

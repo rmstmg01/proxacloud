@@ -14,7 +14,7 @@ import { Input, Select, Textarea } from '../components/ui/Input';
 import { Modal } from '../components/ui/Modal';
 import { Alert, ErrorMessage } from '../components/ui/Alert';
 import { architectureLabel, DistributionLogo } from '../components/DistributionLogo';
-import type { VPSCloudInitImage } from '../types';
+import type { Region, VPSCloudInitImage } from '../types';
 
 function applyImageDefaults<T extends { cloud_init_image_id: number; cloud_init_image_path: string; ssh_user: string; cpu: number; memory_mb: number; disk_gb: number }>(
   prev: T,
@@ -81,6 +81,27 @@ function rootPasswordError(password: string) {
   return '';
 }
 
+function isSharedImage(image: VPSCloudInitImage) {
+  return image.image_path.toLowerCase().startsWith('cloud-images:import/');
+}
+
+function isLocalImage(image: VPSCloudInitImage) {
+  return image.placement === 'local';
+}
+
+// A local fallback image can only be used in a region that includes a node holding it.
+function imageUsableInRegion(image: VPSCloudInitImage, region: Region | undefined) {
+  if (isSharedImage(image) && !isLocalImage(image)) {
+    return true;
+  }
+  if (!isLocalImage(image) || !region) {
+    return false;
+  }
+  return (image.local_nodes ?? []).some((holder) =>
+    region.nodes.some((node) => node.enabled && node.credential_id === holder.credential_id && node.node_name.toLowerCase() === holder.node_name.toLowerCase()),
+  );
+}
+
 function imageFilename(imagePath: string) {
   const clean = imagePath.trim();
   const slash = clean.lastIndexOf('/');
@@ -138,8 +159,8 @@ export function ProvisionVPSPage() {
     return (networks ?? []).filter((network) => allowedIDs.has(network.id));
   }, [networks, selectedRegion]);
   const sharedImages = useMemo(
-    () => discoveredImages.filter((image) => image.image_path.toLowerCase().startsWith('cloud-images:import/')),
-    [discoveredImages],
+    () => discoveredImages.filter((image) => imageUsableInRegion(image, selectedRegion)),
+    [discoveredImages, selectedRegion],
   );
   const imageGroups = useMemo(
     () => distributionOrder.map((distribution) => ({
@@ -201,11 +222,19 @@ export function ProvisionVPSPage() {
   }, [availableNetworks, form.network_profile_id, selectedRegion]);
 
   useEffect(() => {
-    const defaultImage = sharedImages.find((image) => image.is_default) ?? sharedImages[0];
-    if (defaultImage && form.cloud_init_image_id === 0 && form.cloud_init_image_path === '') {
-      setForm((prev) => applyImageDefaults(prev, defaultImage));
+    const hasSelection = form.cloud_init_image_id !== 0 || form.cloud_init_image_path !== '';
+    if (hasSelection && selectedImage) {
+      return;
     }
-  }, [sharedImages, form.cloud_init_image_id, form.cloud_init_image_path]);
+    // Nothing selected, or the selected image is not usable in this region
+    // (a local image on a node outside it): pick a default or clear.
+    const defaultImage = sharedImages.find((image) => image.is_default) ?? sharedImages[0];
+    if (defaultImage) {
+      setForm((prev) => applyImageDefaults(prev, defaultImage));
+    } else if (hasSelection) {
+      setForm((prev) => ({ ...prev, cloud_init_image_id: 0, cloud_init_image_path: '' }));
+    }
+  }, [sharedImages, selectedImage, form.cloud_init_image_id, form.cloud_init_image_path]);
 
   const createMutation = useMutation({
     mutationFn: createVPSInstance,
@@ -229,7 +258,7 @@ export function ProvisionVPSPage() {
     mutationFn: () => discoverVPSCloudInitImagesAutomatically(),
     onSuccess: (discovered) => {
       const cloudImages = discovered
-        .filter((image) => image.image_path.toLowerCase().startsWith('cloud-images:import/'))
+        .filter((image) => isSharedImage(image) || isLocalImage(image))
         .sort((a, b) => {
           if (a.is_default !== b.is_default) {
             return a.is_default ? -1 : 1;
@@ -237,7 +266,9 @@ export function ProvisionVPSPage() {
           return a.name.localeCompare(b.name);
         });
       setDiscoveredImages(cloudImages);
-      const preferred = cloudImages.find((image) => image.image_path.toLowerCase().includes('almalinux')) ?? cloudImages[0];
+      // Prefer shared images; local fallback images are filtered per region afterwards.
+      const sharedFirst = [...cloudImages.filter((image) => !isLocalImage(image)), ...cloudImages.filter(isLocalImage)];
+      const preferred = sharedFirst.find((image) => image.image_path.toLowerCase().includes('almalinux')) ?? sharedFirst[0];
       setForm((prev) => {
         if (preferred) {
           return applyImageDefaults(prev, preferred);
@@ -553,6 +584,14 @@ export function ProvisionVPSPage() {
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-2 text-slate-500">
                             <span className="text-[10px] font-normal leading-4">{architectureLabel(image.architecture)}</span>
+                            {isLocalImage(image) && (
+                              <span
+                                className="rounded bg-amber-50 px-1.5 text-[10px] font-medium leading-4 text-amber-700 ring-1 ring-amber-200"
+                                title="Local image: the VPS is placed on a node that holds this file"
+                              >
+                                Local · {(image.local_nodes ?? []).map((node) => node.node_name).join(', ')}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -566,7 +605,7 @@ export function ProvisionVPSPage() {
               <div className="rounded-md border border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-sm text-slate-600">
                 {discoverImagesMutation.isPending
                   ? 'Discovering cloud images...'
-                  : 'No shared cloud images discovered yet. Upload an image, then refresh.'}
+                  : 'No cloud images available in this location yet. Upload an image to shared or node-local import storage, then refresh.'}
               </div>
             )}
             {discoverImagesMutation.error && <ErrorMessage error={discoverImagesMutation.error} />}

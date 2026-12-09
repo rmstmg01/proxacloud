@@ -131,6 +131,9 @@ func (s *Service) DiscoverImagesAutomatically(storageID ...string) ([]CloudInitI
 			fallbackNodes = append(fallbackNodes, node)
 			continue
 		}
+		for i := range images {
+			images[i].Placement = imagePlacementShared
+		}
 		sharedImages = images
 		sharedDiscovered = true
 		sharedOKNodes = append(sharedOKNodes, node)
@@ -267,7 +270,36 @@ func (s *Service) recordLocalImageScans(scans []localStorageScan, sharedOKNodes 
 		if err := scanCloudInitImage(rows, &image); err != nil {
 			return nil, err
 		}
+		image.Placement = imagePlacementLocal
 		out = append(out, image)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for i := range out {
+		nodes, err := s.availableLocalImageNodes(out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		out[i].LocalNodes = nodes
+	}
+	return out, nil
+}
+
+func (s *Service) availableLocalImageNodes(imageID int64) ([]ImageNodeRef, error) {
+	rows, err := s.db.Query(`SELECT credential_id, node_name FROM vps_cloud_image_locations WHERE image_id = $1 AND available = TRUE ORDER BY node_name`, imageID)
+	if err != nil {
+		return nil, fmt.Errorf("load local cloud image nodes: %w", err)
+	}
+	defer rows.Close()
+	out := make([]ImageNodeRef, 0)
+	for rows.Next() {
+		var node ImageNodeRef
+		if err := rows.Scan(&node.CredentialID, &node.NodeName); err != nil {
+			return nil, fmt.Errorf("read local cloud image node: %w", err)
+		}
+		out = append(out, node)
 	}
 	return out, rows.Err()
 }
